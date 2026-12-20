@@ -1,0 +1,19 @@
+name = "dove-unipi-worker"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "dove-unipi-db"
+database_id = "a78a4309-e40b-42a0-8ae9-54d7e6e7126e"
+
+[vars]
+ALLOWED_WEB_ORIGIN = "https://unipi.lamappa.org"
+
+# Secrets (impostare SOLO con `wrangler secret put`, MAI committare):
+#   BOT_SECRET     -> chiave completa per dove-unipi-bot (/api/venues/*, /api/places, /api/user/settings, /api/status)
+#   ESAMI_API_KEY  -> chiave read-only minima per esami-unipi-worker (SOLO /api/venues/snapshot, /api/venues/resolve, /api/status)
+#   ADMIN_SECRET   -> opzionale, per futuri endpoint /api/admin/*

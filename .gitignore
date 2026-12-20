@@ -1,3 +1,86 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
 
+# Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+env.bak/
+venv.bak/
+
+# Environment Variables & Secrets
+.env
+.env.*
+*.env
+*.secret
+*.pem
+*.key
+!.env.example
+
+# Operating System Files
 .DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# IDE & Editor Settings
+.vscode/
+.idea/
+*.swp
+*.swo
+*.sublime-project
+*.sublime-workspace
+
+# Logs
 *.log
+logs/
+
+# Cloudflare & Node Artifacts
+cloudflare-worker/.wrangler/
+cloudflare-worker/node_modules/
+node_modules/
+.wrangler/
+package-lock.json
+
+# File locali / documentazione interna / DB / test e script non necessari in repo
+docs/
+db/
+scripts/
+tests/
+locales/README.md
+data/*.geojson
+data/campus_canonical.json
+data/*.sqlite
+data/*.sqlite3
+data/*.db
+private/
+app.html
+bot.py.bak
+bot2.py
+
+# Antigravity / Agent runtime artifacts
+.gemini/
