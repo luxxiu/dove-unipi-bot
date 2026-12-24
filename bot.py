@@ -96,6 +96,7 @@ ASSETS_BASE_URL = os.environ.get(
 ).rstrip("/")
 ASSETS_REF = os.environ.get("ASSETS_REF", "main").strip()
 ASSETS_ICONS_VERSION = os.environ.get("ASSETS_ICONS_VERSION", "20261220_v1").strip()
+ASSETS_PLACE_ICONS_VERSION = os.environ.get("ASSETS_PLACE_ICONS_VERSION", "20261224_v1").strip()
 
 BOT_SECRET = os.environ.get("BOT_SECRET", "").strip()
 
@@ -365,10 +366,10 @@ ICONS: Dict[str, str] = {
     "red": build_asset_url("assets/icons/red.png", version=ASSETS_ICONS_VERSION),
     "table": build_asset_url("assets/icons/table.png", version=ASSETS_ICONS_VERSION),
     "default_building": build_asset_url("assets/icons/edifici/default.png", version=ASSETS_ICONS_VERSION),
-    "biblioteca": build_asset_url("assets/icons/biblioteca.png", version=ASSETS_ICONS_VERSION),
-    "museo": build_asset_url("assets/icons/museo.png", version=ASSETS_ICONS_VERSION),
-    "ufficio": build_asset_url("assets/icons/ufficio.png", version=ASSETS_ICONS_VERSION),
-    "dipartimento": build_asset_url("assets/icons/dipartimento.png", version=ASSETS_ICONS_VERSION),
+    "biblioteca": build_asset_url("assets/icons/biblioteca.png", version=ASSETS_PLACE_ICONS_VERSION),
+    "museo": build_asset_url("assets/icons/museo.png", version=ASSETS_PLACE_ICONS_VERSION),
+    "ufficio": build_asset_url("assets/icons/ufficio.png", version=ASSETS_PLACE_ICONS_VERSION),
+    "dipartimento": build_asset_url("assets/icons/dipartimento.png", version=ASSETS_PLACE_ICONS_VERSION),
 }
 
 _available_building_icons: Optional[Set[str]] = None
