@@ -6,13 +6,15 @@
  *   - GET  /api/status                    -> scope: bot | esami | admin
  *   - GET  /api/venues/snapshot[?scope=]  -> scope: bot | esami | admin (scope=core | full, supporta ETag)
  *   - GET  /api/venues/resolve?q=...      -> scope: bot | esami | admin
- *   - GET  /api/places[?category=...]     -> scope: bot | admin
- *   - GET  /api/user/settings?telegram_id -> scope: bot | admin (ESAMI_API_KEY bloccata con 403)
- *   - POST /api/user/settings             -> scope: bot | admin (ESAMI_API_KEY bloccata con 403)
+ *   - GET  /api/places[?category=&include=hours,overrides&from_date=]
+ *                                         -> scope: bot | admin (tutte), mense (SOLO category=mensa via Service Binding, ETag/304)
+ *   - GET  /api/user/settings?telegram_id -> scope: bot | admin (ESAMI_API_KEY/MENSE_API_KEY bloccate con 403)
+ *   - POST /api/user/settings             -> scope: bot | admin (ESAMI_API_KEY/MENSE_API_KEY bloccate con 403)
  *
  * Secrets (wrangler secret put):
  *   BOT_SECRET     -> accesso completo per dove-unipi-bot
  *   ESAMI_API_KEY  -> accesso read-only minimo per esami-unipi-worker (appelliunipibot)
+ *   MENSE_API_KEY  -> accesso read-only blindato per mense-unipi-worker (SOLO GET /api/places?category=mensa + no Origin/Referer + Service Binding)
  *   ADMIN_SECRET   -> opzionale, per gestione/admin
  */
 
@@ -91,6 +93,7 @@ function extractPresentedSecret(request) {
  *   - 'admin' -> ADMIN_SECRET
  *   - 'bot'   -> BOT_SECRET
  *   - 'esami' -> ESAMI_API_KEY
+ *   - 'mense' -> MENSE_API_KEY
  */
 function authenticateRequest(request, env) {
   const presented = extractPresentedSecret(request);
@@ -104,6 +107,9 @@ function authenticateRequest(request, env) {
 
   const esamiKey = String(env.ESAMI_API_KEY || "").trim();
   if (esamiKey && timingSafeEqual(presented, esamiKey)) return "esami";
+
+  const menseKey = String(env.MENSE_API_KEY || "").trim();
+  if (menseKey && timingSafeEqual(presented, menseKey)) return "mense";
 
   return null;
 }
@@ -177,6 +183,7 @@ async function handleStatus(env, corsHeaders) {
        (SELECT COUNT(*) FROM classrooms) AS classrooms,
        (SELECT COUNT(*) FROM places) AS places,
        (SELECT COUNT(*) FROM place_opening_hours) AS opening_hours,
+       (SELECT COUNT(*) FROM place_schedule_overrides) AS schedule_overrides,
        (SELECT COUNT(*) FROM venue_aliases) AS aliases`
   ).first();
 
@@ -303,7 +310,7 @@ async function handleVenuesSnapshot(request, url, env, corsHeaders) {
   };
 
   if (scope === "full") {
-    const [placesRes, ohRes] = await Promise.all([
+    const [placesRes, ohRes, ovRes] = await Promise.all([
       env.DB.prepare(
         `SELECT place_id, category, nome, aliases_json, polo_id, edificio_id, piano_id, livello,
                 indirizzo, lat, lon, website_url, google_maps_url, apple_maps_url,
@@ -313,6 +320,11 @@ async function handleVenuesSnapshot(request, url, env, corsHeaders) {
       env.DB.prepare(
         `SELECT place_id, schedule_kind, weekly_json, chiusure_festive_json, eccezioni_json, note
          FROM place_opening_hours ORDER BY place_id, schedule_kind`
+      ).all(),
+      env.DB.prepare(
+        `SELECT override_id, place_id, schedule_kind, start_date, end_date, is_closed,
+                intervals_json, reason_code, note_it, note_en, source, updated_at_ms
+         FROM place_schedule_overrides ORDER BY place_id, start_date, schedule_kind`
       ).all(),
     ]);
 
@@ -345,6 +357,20 @@ async function handleVenuesSnapshot(request, url, env, corsHeaders) {
       chiusure_festive: parseJsonSafe(oh.chiusure_festive_json, []),
       eccezioni: parseJsonSafe(oh.eccezioni_json, {}),
       note: oh.note,
+    }));
+    payload.place_schedule_overrides = (ovRes.results || []).map((ov) => ({
+      override_id: ov.override_id,
+      place_id: ov.place_id,
+      schedule_kind: ov.schedule_kind,
+      start_date: ov.start_date,
+      end_date: ov.end_date,
+      is_closed: Boolean(ov.is_closed),
+      intervals: parseJsonSafe(ov.intervals_json, null),
+      reason_code: ov.reason_code || null,
+      note_it: ov.note_it || "",
+      note_en: ov.note_en || "",
+      source: ov.source || "manual",
+      updated_at_ms: ov.updated_at_ms || 0,
     }));
   }
 
@@ -404,10 +430,54 @@ async function handleVenuesResolve(url, env, corsHeaders) {
   );
 }
 
-async function handlePlaces(url, env, corsHeaders) {
+const ALLOWED_MENSE_QUERY_PARAMS = new Set(["category", "include", "from_date"]);
+const MENSE_INTERNAL_HOSTNAME = "dove-unipi-worker.internal";
+
+function isAllowedMenseCaller(request, url, env) {
+  // Nessuna chiamata da browser (server-to-server puro)
+  if ((request.headers.get("Origin") || "").trim() || (request.headers.get("Referer") || "").trim()) {
+    return false;
+  }
+  // Quando attivo, accetta solo richieste provenienti dal Service Binding interno di Cloudflare
+  const requireBinding = String(env.REQUIRE_MENSE_SERVICE_BINDING || "0").trim() === "1";
+  if (requireBinding && (url.hostname.toLowerCase() !== MENSE_INTERNAL_HOSTNAME || url.port)) {
+    return false;
+  }
+  // Solo query param previsti e senza duplicati (anti HTTP parameter pollution)
+  const seen = new Set();
+  for (const key of url.searchParams.keys()) {
+    if (!ALLOWED_MENSE_QUERY_PARAMS.has(key) || seen.has(key)) return false;
+    seen.add(key);
+  }
+  return seen.has("category");
+}
+
+async function handlePlaces(request, url, env, role, corsHeaders) {
   const category = (url.searchParams.get("category") || "").trim().toLowerCase();
+  const effectiveCors = role === "mense" ? {} : corsHeaders;
+  const extraSecurity = role === "mense" ? { "X-Robots-Tag": "noindex, nofollow" } : {};
+  if (role === "mense" && (category !== "mensa" || !isAllowedMenseCaller(request, url, env))) {
+    return jsonResponse({ ok: false, error: "forbidden" }, 403, {
+      ...extraSecurity,
+      "Cache-Control": "no-store",
+    });
+  }
   if (category && !ALLOWED_PLACE_CATEGORIES.has(category)) {
     return jsonResponse({ ok: false, error: "invalid_category" }, 400, corsHeaders);
+  }
+
+  const rawInclude = (url.searchParams.get("include") || "").trim().toLowerCase();
+  const includeTokens = new Set(
+    rawInclude
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  const includeHours = includeTokens.has("hours") || includeTokens.has("all");
+  const includeOverrides = includeTokens.has("overrides") || includeTokens.has("all");
+  const fromDateRaw = (url.searchParams.get("from_date") || "").trim();
+  if (fromDateRaw && !/^\d{4}-\d{2}-\d{2}$/.test(fromDateRaw)) {
+    return jsonResponse({ ok: false, error: "invalid_from_date" }, 400, corsHeaders);
   }
 
   const query = category
@@ -425,32 +495,140 @@ async function handlePlaces(url, env, corsHeaders) {
       );
 
   const res = await query.all();
-  const places = (res.results || []).map((pl) => ({
-    place_id: pl.place_id,
-    category: pl.category,
-    nome: pl.nome,
-    aliases: parseJsonSafe(pl.aliases_json, []),
-    polo_id: pl.polo_id,
-    edificio_id: pl.edificio_id,
-    piano_id: pl.piano_id,
-    livello: pl.livello,
-    indirizzo: pl.indirizzo,
-    lat: pl.lat,
-    lon: pl.lon,
-    website_url: pl.website_url,
-    google_maps_url: pl.google_maps_url,
-    apple_maps_url: pl.apple_maps_url,
-    contacts: parseJsonSafe(pl.contacts_json, {}),
-    links: parseJsonSafe(pl.links_json, {}),
-    coords: parseJsonSafe(pl.coords_json, {}),
-    osm_ids: parseJsonSafe(pl.osm_ids_json, []),
-    metadata: parseJsonSafe(pl.metadata_json, {}),
-    note: pl.note,
-  }));
+  const rows = res.results || [];
+  const hoursByPlace = new Map();
+  const overridesByPlace = new Map();
 
-  return jsonResponse({ ok: true, count: places.length, places }, 200, {
-    ...corsHeaders,
-    "Cache-Control": "private, max-age=300",
+  if (rows.length > 0 && (includeHours || includeOverrides)) {
+    const tasks = [];
+    if (includeHours) {
+      const ohStmt = category
+        ? env.DB.prepare(
+            `SELECT oh.place_id, oh.schedule_kind, oh.weekly_json, oh.chiusure_festive_json, oh.eccezioni_json, oh.note
+             FROM place_opening_hours oh
+             JOIN places p ON p.place_id = oh.place_id
+             WHERE p.category = ?
+             ORDER BY oh.place_id, oh.schedule_kind`
+          ).bind(category)
+        : env.DB.prepare(
+            `SELECT place_id, schedule_kind, weekly_json, chiusure_festive_json, eccezioni_json, note
+             FROM place_opening_hours
+             ORDER BY place_id, schedule_kind`
+          );
+      tasks.push(
+        ohStmt.all().then((ohRes) => {
+          for (const oh of ohRes.results || []) {
+            if (!hoursByPlace.has(oh.place_id)) hoursByPlace.set(oh.place_id, {});
+            hoursByPlace.get(oh.place_id)[oh.schedule_kind] = {
+              weekly: parseJsonSafe(oh.weekly_json, {}),
+              chiusure_festive: parseJsonSafe(oh.chiusure_festive_json, []),
+              eccezioni: parseJsonSafe(oh.eccezioni_json, {}),
+              note: oh.note || null,
+            };
+          }
+        })
+      );
+    }
+    if (includeOverrides) {
+      const whereParts = [];
+      const ovParams = [];
+      if (category) {
+        whereParts.push("p.category = ?");
+        ovParams.push(category);
+      }
+      if (fromDateRaw) {
+        whereParts.push("ov.end_date >= ?");
+        ovParams.push(fromDateRaw);
+      }
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+      const ovStmt = env.DB.prepare(
+        `SELECT ov.override_id, ov.place_id, ov.schedule_kind, ov.start_date, ov.end_date,
+                ov.is_closed, ov.intervals_json, ov.reason_code, ov.note_it, ov.note_en,
+                ov.source, ov.updated_at_ms
+         FROM place_schedule_overrides ov
+         JOIN places p ON p.place_id = ov.place_id
+         ${whereSql}
+         ORDER BY ov.place_id, ov.start_date, ov.schedule_kind`
+      );
+      const boundOv = ovParams.length > 0 ? ovStmt.bind(...ovParams) : ovStmt;
+      tasks.push(
+        boundOv.all().then((ovRes) => {
+          for (const ov of ovRes.results || []) {
+            if (!overridesByPlace.has(ov.place_id)) overridesByPlace.set(ov.place_id, []);
+            overridesByPlace.get(ov.place_id).push({
+              override_id: ov.override_id,
+              schedule_kind: ov.schedule_kind,
+              start_date: ov.start_date,
+              end_date: ov.end_date,
+              is_closed: Boolean(ov.is_closed),
+              intervals: parseJsonSafe(ov.intervals_json, null),
+              reason_code: ov.reason_code || null,
+              note_it: ov.note_it || "",
+              note_en: ov.note_en || "",
+              source: ov.source || "manual",
+              updated_at_ms: ov.updated_at_ms || 0,
+            });
+          }
+        })
+      );
+    }
+    await Promise.all(tasks);
+  }
+
+  const places = rows.map((pl) => {
+    const out = {
+      place_id: pl.place_id,
+      category: pl.category,
+      nome: pl.nome,
+      aliases: parseJsonSafe(pl.aliases_json, []),
+      polo_id: pl.polo_id,
+      edificio_id: pl.edificio_id,
+      piano_id: pl.piano_id,
+      livello: pl.livello,
+      indirizzo: pl.indirizzo,
+      lat: pl.lat,
+      lon: pl.lon,
+      website_url: pl.website_url,
+      google_maps_url: pl.google_maps_url,
+      apple_maps_url: pl.apple_maps_url,
+      contacts: parseJsonSafe(pl.contacts_json, {}),
+      links: parseJsonSafe(pl.links_json, {}),
+      coords: parseJsonSafe(pl.coords_json, {}),
+      osm_ids: parseJsonSafe(pl.osm_ids_json, []),
+      metadata: parseJsonSafe(pl.metadata_json, {}),
+      note: pl.note,
+    };
+    if (includeHours) out.opening_hours = hoursByPlace.get(pl.place_id) || {};
+    if (includeOverrides) out.schedule_overrides = overridesByPlace.get(pl.place_id) || [];
+    return out;
+  });
+
+  const body = JSON.stringify({ ok: true, count: places.length, places });
+  const etag = `"${await sha256ShortHex(body)}"`;
+  const clientEtag = (request.headers.get("If-None-Match") || "").trim().replace(/^W\//i, "");
+  if (clientEtag && clientEtag === etag) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ...baseSecurityHeaders(),
+        ...effectiveCors,
+        ...extraSecurity,
+        ETag: etag,
+        "Cache-Control": "private, max-age=300",
+      },
+    });
+  }
+
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...baseSecurityHeaders(),
+      ...effectiveCors,
+      ...extraSecurity,
+      ETag: etag,
+      "Cache-Control": "private, max-age=300",
+    },
   });
 }
 
@@ -593,9 +771,9 @@ export default {
       }
 
       if (path === "/api/places" && request.method === "GET") {
-        const auth = requireRole(request, env, ["admin", "bot"], corsHeaders);
+        const auth = requireRole(request, env, ["admin", "bot", "mense"], corsHeaders);
         if (auth.response) return auth.response;
-        return await handlePlaces(url, env, corsHeaders);
+        return await handlePlaces(request, url, env, auth.role, corsHeaders);
       }
 
       if (path === "/api/user/settings") {

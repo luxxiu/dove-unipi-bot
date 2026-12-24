@@ -1,11 +1,13 @@
+import ast
 import asyncio
+import html
 import logging
 import os
 import re
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
@@ -121,6 +123,18 @@ CINECA_CACHE_TTL_SECONDS = int(os.environ.get("CINECA_CACHE_TTL_SECONDS", "300")
 CINECA_CACHE_MAX_SIZE = int(os.environ.get("CINECA_CACHE_MAX_SIZE", "128"))
 CINECA_TIMEOUT_SECONDS = float(os.environ.get("CINECA_TIMEOUT_SECONDS", "8.0"))
 CINECA_RETRY_DELAYS = (0.0, 0.4)
+
+# --- SBA API (Orari Biblioteche) ---
+SBA_API_URL = os.environ.get(
+    "SBA_API_URL",
+    "https://www.sba.unipi.it/it/opening_hours/instances",
+).strip()
+SBA_CACHE_TTL_SECONDS = int(os.environ.get("SBA_CACHE_TTL_SECONDS", "300"))
+SBA_CACHE_MAX_SIZE = int(os.environ.get("SBA_CACHE_MAX_SIZE", "64"))
+SBA_TIMEOUT_SECONDS = float(os.environ.get("SBA_TIMEOUT_SECONDS", "8.0"))
+SBA_RETRY_DELAYS = (0.0, 0.4)
+
+SUPPORTED_PLACE_CATEGORIES = frozenset({"biblioteca", "museo", "ufficio"})
 
 # --- HTTP Client & Cache Limits (Render 512MB RAM) ---
 HTTP_TIMEOUT_SECONDS = float(os.environ.get("HTTP_TIMEOUT_SECONDS", "6.0"))
@@ -351,6 +365,10 @@ ICONS: Dict[str, str] = {
     "red": build_asset_url("assets/icons/red.png", version=ASSETS_ICONS_VERSION),
     "table": build_asset_url("assets/icons/table.png", version=ASSETS_ICONS_VERSION),
     "default_building": build_asset_url("assets/icons/edifici/default.png", version=ASSETS_ICONS_VERSION),
+    "biblioteca": build_asset_url("assets/icons/biblioteca.png", version=ASSETS_ICONS_VERSION),
+    "museo": build_asset_url("assets/icons/museo.png", version=ASSETS_ICONS_VERSION),
+    "ufficio": build_asset_url("assets/icons/ufficio.png", version=ASSETS_ICONS_VERSION),
+    "dipartimento": build_asset_url("assets/icons/dipartimento.png", version=ASSETS_ICONS_VERSION),
 }
 
 _available_building_icons: Optional[Set[str]] = None
@@ -382,6 +400,12 @@ def get_building_icon_url(
     if polo_id and polo_id in available:
         return build_asset_url(f"assets/icons/edifici/{polo_id}.png", version=ASSETS_ICONS_VERSION)
     return ICONS["default_building"]
+
+
+def get_place_icon_url(category: str) -> str:
+    """Restituisce l'URL dell'icona squircle dedicata alla categoria (biblioteca, museo, ufficio, dipartimento)."""
+    cat = (category or "").strip().lower()
+    return ICONS.get(cat, ICONS["default_building"])
 
 
 def _prune_cache(cache_dict: dict, max_size: int) -> None:
@@ -437,20 +461,30 @@ def _format_lecturer_list(docenti: list, lang: str = DEFAULT_LANG) -> str:
 # 3. DATA & API CLIENT (SOLO CLOUDFLARE WORKER D1 + CACHE RAM + CINECA UP)
 # ==============================================================================
 
-_EMPTY_AULE_DATA: Dict[str, Any] = {"pois": [], "piani": {}, "edifici": {}, "poli": {}}
+_EMPTY_AULE_DATA: Dict[str, Any] = {
+    "pois": [],
+    "piani": {},
+    "edifici": {},
+    "poli": {},
+    "places": [],
+    "departments": [],
+}
 _worker_venues_cache: Optional[Dict[str, Any]] = None
 _worker_venues_etag: Optional[str] = None
 _worker_venues_ts: float = 0.0
 _DATA_VERSION: int = 0
 _UI_CACHE: Dict[Tuple[Any, ...], Any] = {}
 _SEARCH_CACHE: Dict[Tuple[int, str], list] = {}
+_ENTITY_SEARCH_CACHE: Dict[Tuple[int, str, str], list] = {}
 _cineca_cache: Dict[Tuple[str, str], Tuple[float, list]] = {}
+_sba_cache: Dict[Tuple[str, str, str], Tuple[float, list]] = {}
 _USER_LANG: Dict[int, str] = {}
 _USER_LANG_MISS_TS: Dict[int, float] = {}
 _SYNCED_USERS_TS: Dict[int, float] = {}
 _BG_TASKS: Set[asyncio.Task] = set()
 
 _CINECA_LINK_RE = re.compile(r"linkCalendarioId=([a-zA-Z0-9]+)")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def invalidate_data_caches() -> None:
@@ -458,6 +492,7 @@ def invalidate_data_caches() -> None:
     global _available_building_icons
     _UI_CACHE.clear()
     _SEARCH_CACHE.clear()
+    _ENTITY_SEARCH_CACHE.clear()
     _available_building_icons = None
 
 
@@ -553,7 +588,59 @@ def _snapshot_to_aule_data(snapshot: Dict[str, Any]) -> Dict[str, Any]:
             "links": c.get("links") or {},
         })
 
-    return {"poli": poli, "edifici": edifici, "piani": piani, "pois": pois}
+    places: List[Dict[str, Any]] = []
+    for pl in snapshot.get("places") or []:
+        pl_id = pl.get("place_id")
+        cat = (pl.get("category") or "").strip().lower()
+        if not pl_id or cat not in SUPPORTED_PLACE_CATEGORIES:
+            continue
+        links = dict(pl.get("links") or {})
+        if pl.get("google_maps_url"):
+            links["google_maps"] = pl["google_maps_url"]
+        if pl.get("apple_maps_url"):
+            links["apple_maps"] = pl["apple_maps_url"]
+        places.append({
+            "id": str(pl_id),
+            "category": cat,
+            "nome": pl.get("nome") or "",
+            "alias": pl.get("aliases") or [],
+            "indirizzo": pl.get("indirizzo") or "",
+            "website_url": pl.get("website_url") or "",
+            "google_maps_url": pl.get("google_maps_url") or links.get("google_maps") or "",
+            "links": links,
+            "metadata": pl.get("metadata") or {},
+            "note": pl.get("note") or "",
+        })
+
+    departments: List[Dict[str, Any]] = []
+    for d in snapshot.get("departments") or []:
+        did = d.get("dipartimento_id")
+        if not did:
+            continue
+        links = dict(d.get("links") or {})
+        if d.get("google_maps_url"):
+            links["google_maps"] = d["google_maps_url"]
+        departments.append({
+            "id": str(did),
+            "category": "dipartimento",
+            "nome": d.get("nome") or "",
+            "alias": [d["dip_esami_code"]] if d.get("dip_esami_code") else [],
+            "indirizzo": d.get("indirizzo") or "",
+            "website_url": d.get("website_url") or d.get("unipi_url") or "",
+            "google_maps_url": d.get("google_maps_url") or links.get("google_maps") or "",
+            "links": links,
+            "metadata": {},
+            "note": d.get("note") or "",
+        })
+
+    return {
+        "poli": poli,
+        "edifici": edifici,
+        "piani": piani,
+        "pois": pois,
+        "places": places,
+        "departments": departments,
+    }
 
 
 async def refresh_venues_from_worker(force: bool = False) -> bool:
@@ -576,7 +663,7 @@ async def refresh_venues_from_worker(force: bool = False) -> bool:
         client = get_http_client()
         resp = await client.get(
             f"{CLOUDFLARE_WORKER_URL}/api/venues/snapshot",
-            params={"scope": "core"},
+            params={"scope": "full"},
             headers=headers,
             timeout=10.0,
         )
@@ -593,7 +680,8 @@ async def refresh_venues_from_worker(force: bool = False) -> bool:
                 invalidate_data_caches()
                 logger.info(
                     f"Caricati dati dal Worker D1 v{_DATA_VERSION} "
-                    f"(POIs: {len(_worker_venues_cache['pois'])}, poli: {len(_worker_venues_cache['poli'])})"
+                    f"(POIs: {len(_worker_venues_cache['pois'])}, poli: {len(_worker_venues_cache['poli'])}, "
+                    f"luoghi: {len(_worker_venues_cache['places'])}, dip.: {len(_worker_venues_cache['departments'])})"
                 )
                 return True
         logger.warning(f"Refresh snapshot Worker fallito: HTTP {resp.status_code}")
@@ -871,6 +959,231 @@ async def get_polo_events_today(polo_id: str, now_dt: datetime) -> list:
     return await fetch_cineca_events(cal_id, now_dt.strftime("%Y-%m-%d"))
 
 
+def format_place_address(raw_address: Any, lang: str = DEFAULT_LANG) -> str:
+    """Normalizza l'indirizzo di un luogo/dipartimento (gestisce anche liste serializzate)."""
+    if isinstance(raw_address, (list, tuple)):
+        parts = [str(x).strip() for x in raw_address if str(x).strip()]
+        return " / ".join(parts) if parts else t("place.address_unavailable", lang)
+    cleaned = str(raw_address or "").strip()
+    if not cleaned:
+        return t("place.address_unavailable", lang)
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        try:
+            parsed = ast.literal_eval(cleaned)
+            if isinstance(parsed, (list, tuple)):
+                parts = [str(x).strip() for x in parsed if str(x).strip()]
+                if parts:
+                    return " / ".join(parts)
+        except (ValueError, SyntaxError):
+            pass
+    return cleaned
+
+
+def get_week_bounds(dt: datetime) -> Tuple[date, date]:
+    """Restituisce (lunedì, domenica) della settimana contenente la data indicata."""
+    target = dt.date()
+    monday = target - timedelta(days=target.weekday())
+    sunday = monday + timedelta(days=6)
+    return monday, sunday
+
+
+def extract_library_nid(place: dict) -> Optional[str]:
+    """Estrae il Node ID (nid) SBA della biblioteca da metadata.nid o place_id numerico."""
+    meta = place.get("metadata") or {}
+    nid = str(meta.get("nid") or "").strip()
+    if nid.isdigit():
+        return nid
+    pid = str(place.get("id") or "").strip()
+    if pid.isdigit():
+        return pid
+    return None
+
+
+def _normalize_hhmm(raw_time: Any) -> Optional[str]:
+    """Converte '09:00' o '09:00:00' in formato canonico 'HH:MM'."""
+    val = str(raw_time or "").strip()
+    if len(val) >= 5 and val[2] == ":" and val[:2].isdigit() and val[3:5].isdigit():
+        return val[:5]
+    return None
+
+
+def _merge_time_intervals(intervals: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Ordina e unisce intervalli orari ('HH:MM', 'HH:MM') contigui o sovrapposti."""
+    if not intervals:
+        return []
+    ordered = sorted(set(intervals))
+    merged: List[Tuple[str, str]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _strip_notice_text(raw_notice: Any) -> str:
+    """Pulisce eventuali tag/entità HTML negli avvisi dell'API SBA."""
+    text = html.unescape(str(raw_notice or ""))
+    text = _HTML_TAG_RE.sub(" ", text)
+    return " ".join(text.split()).strip()
+
+
+def _weekday_short(day_obj: date, lang: str = DEFAULT_LANG) -> str:
+    keys = (
+        "place.weekday_mon",
+        "place.weekday_tue",
+        "place.weekday_wed",
+        "place.weekday_thu",
+        "place.weekday_fri",
+        "place.weekday_sat",
+        "place.weekday_sun",
+    )
+    return t(keys[day_obj.weekday()], lang)
+
+
+def _compute_library_today_status(
+    today_intervals: List[Tuple[str, str]],
+    now_dt: datetime,
+    lang: str = DEFAULT_LANG,
+) -> str:
+    """Calcola lo stato aperto/chiuso odierno della biblioteca dagli intervalli SBA del giorno."""
+    if not today_intervals:
+        return t("place.hours_closed_today", lang)
+    now_hhmm = now_dt.strftime("%H:%M")
+    for start, end in today_intervals:
+        if start <= now_hhmm < end:
+            return t("place.hours_open_until", lang, time=end)
+    for start, _ in today_intervals:
+        if start > now_hhmm:
+            return t("place.hours_opens_at", lang, time=start)
+    return t("place.hours_closed_today", lang)
+
+
+async def fetch_sba_opening_hours(nid: str, from_date: str, to_date: str) -> Optional[list]:
+    """Interroga l'API pubblica SBA per gli orari di una biblioteca con cache limitata e retry."""
+    cache_key = (str(nid), from_date, to_date)
+    now_ts = time.monotonic()
+    cached = _sba_cache.get(cache_key)
+    if cached and (now_ts - cached[0]) < SBA_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    params = {"nid": str(nid), "from_date": from_date, "to_date": to_date}
+    headers = {"User-Agent": f"{BOT_SERVICE_NAME}/1.0", "Accept": "application/json"}
+    client = get_http_client()
+    for attempt, delay in enumerate(SBA_RETRY_DELAYS):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            resp = await client.get(
+                SBA_API_URL,
+                params=params,
+                headers=headers,
+                timeout=SBA_TIMEOUT_SECONDS,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, list):
+                    _prune_cache(_sba_cache, SBA_CACHE_MAX_SIZE)
+                    _sba_cache[cache_key] = (now_ts, data)
+                    return data
+            if 400 <= resp.status_code < 500 and resp.status_code != 429:
+                logger.warning(f"Chiamata SBA rifiutata ({resp.status_code}) per nid={nid}")
+                break
+            logger.warning(
+                f"Chiamata SBA HTTP {resp.status_code} per nid={nid} (tentativo {attempt + 1})"
+            )
+        except Exception as e:
+            if attempt == len(SBA_RETRY_DELAYS) - 1:
+                logger.warning(f"Chiamata SBA fallita per nid={nid}: {e}")
+
+    if cached:
+        return cached[1]
+    return None
+
+
+def build_library_weekly_hours_info(
+    instances: Optional[list],
+    now_dt: datetime,
+    lang: str = DEFAULT_LANG,
+) -> Dict[str, Any]:
+    """Trasforma le istanze SBA della settimana in tabella DD/MM + stato giornaliero."""
+    lang_norm = resolve_lang(lang)
+    monday, sunday = get_week_bounds(now_dt)
+
+    if instances is None:
+        return {
+            "status_text": t("place.hours_error", lang_norm),
+            "table_cells": None,
+            "rows_list": [],
+            "notices": [],
+            "error": True,
+        }
+
+    by_date: Dict[str, List[Tuple[str, str]]] = {}
+    notices: List[str] = []
+    seen_notices: Set[str] = set()
+
+    for ev in instances:
+        if not isinstance(ev, dict):
+            continue
+        date_str = str(ev.get("date") or "").strip()[:10]
+        if not date_str:
+            continue
+        start_hhmm = _normalize_hhmm(ev.get("start_time"))
+        end_hhmm = _normalize_hhmm(ev.get("end_time"))
+        if start_hhmm and end_hhmm:
+            by_date.setdefault(date_str, []).append((start_hhmm, end_hhmm))
+        notice = _strip_notice_text(ev.get("notice"))
+        if notice:
+            try:
+                day_lbl = date.fromisoformat(date_str).strftime("%d/%m")
+                note_entry = f"{day_lbl}: {notice}"
+            except ValueError:
+                note_entry = notice
+            if note_entry not in seen_notices:
+                seen_notices.add(note_entry)
+                notices.append(note_entry)
+
+    week_days = [monday + timedelta(days=i) for i in range(7)]
+    today_str = now_dt.date().isoformat()
+    today_intervals = _merge_time_intervals(by_date.get(today_str, []))
+    closed_label = t("place.closed", lang_norm)
+
+    if not any(by_date.get(d.isoformat()) for d in week_days):
+        status_text = t("place.hours_empty", lang_norm)
+    else:
+        status_text = _compute_library_today_status(today_intervals, now_dt, lang=lang_norm)
+
+    table_cells: list = [
+        [
+            {"text": t("common.col_date", lang_norm), "is_header": True, "align": "center"},
+            {"text": t("common.col_hours", lang_norm), "is_header": True, "align": "center"},
+        ]
+    ]
+    rows_list: List[Dict[str, str]] = []
+    for d_obj in week_days:
+        day_iso = d_obj.isoformat()
+        is_today = day_iso == today_str
+        merged = _merge_time_intervals(by_date.get(day_iso, []))
+        hours_str = ", ".join(f"{s} – {e}" for s, e in merged) if merged else closed_label
+        date_cell = f"{_weekday_short(d_obj, lang_norm)} {d_obj.strftime('%d/%m')}"
+        table_cells.append([
+            {"text": {"type": "bold", "text": date_cell} if is_today else date_cell, "align": "center"},
+            {"text": {"type": "bold", "text": hours_str} if is_today else hours_str, "align": "center"},
+        ])
+        rows_list.append({"date": date_cell, "hours": hours_str})
+
+    return {
+        "status_text": status_text,
+        "table_cells": table_cells,
+        "rows_list": rows_list,
+        "notices": notices,
+        "error": False,
+    }
+
+
 def _event_matches_aula(ev: dict, aula_id: str, codice_clean: str) -> bool:
     for a in ev.get("aule", []):
         aid = a.get("id")
@@ -956,6 +1269,46 @@ def compute_aula_status(
     return _pack(True, "free_all_day")
 
 
+def _score_aula(
+    query_clean: str,
+    tokens: List[str],
+    poi: dict,
+    edificio: dict,
+    polo: dict,
+) -> int:
+    """Calcola il punteggio di rilevanza di un'aula rispetto alla query normalizzata."""
+    codice = (poi.get("codice") or "").strip().lower()
+    nome = (poi.get("nome") or "").strip().lower()
+    tipo = (poi.get("tipo") or "").strip().lower()
+    ed_nome = (edificio.get("nome") or "").strip().lower()
+    polo_nome = (polo.get("nome") or "").strip().lower()
+    aliases = [a.lower() for a in polo.get("alias", [])] + [a.lower() for a in poi.get("alias", [])]
+
+    searchable_corpus = f"{codice} {nome} {tipo} {ed_nome} {polo_nome} {' '.join(aliases)}"
+    if not all(tok in searchable_corpus for tok in tokens):
+        return 0
+
+    if codice == query_clean:
+        return 130
+    if nome == query_clean:
+        return 120
+    if codice.endswith(f" {query_clean}") or codice.startswith(f"{query_clean} "):
+        return 100
+    if any(part == query_clean for part in codice.split()):
+        return 95
+    if query_clean in codice:
+        return 80
+    if query_clean in nome:
+        return 70
+    if any(query_clean == a for a in aliases):
+        return 65
+    if query_clean in polo_nome:
+        return 60
+    if query_clean in ed_nome:
+        return 50
+    return 30
+
+
 def search_aule(query: str, pois: list, piani: dict, edifici: dict, poli: dict) -> list:
     """Esegue una ricerca per rilevanza tra le aule e le sale (con cache in RAM legata a _DATA_VERSION)."""
     query_clean = query.strip().lower()
@@ -973,40 +1326,9 @@ def search_aule(query: str, pois: list, piani: dict, edifici: dict, poli: dict) 
         piano = piani.get(poi.get("piano_id", ""), {})
         edificio = edifici.get(piano.get("edificio_id", ""), {})
         polo = poli.get(edificio.get("polo_id", ""), {})
-
-        codice = (poi.get("codice") or "").strip().lower()
-        nome = (poi.get("nome") or "").strip().lower()
-        tipo = (poi.get("tipo") or "").strip().lower()
-        ed_nome = (edificio.get("nome") or "").strip().lower()
-        polo_nome = (polo.get("nome") or "").strip().lower()
-        aliases = [a.lower() for a in polo.get("alias", [])] + [a.lower() for a in poi.get("alias", [])]
-
-        searchable_corpus = f"{codice} {nome} {tipo} {ed_nome} {polo_nome} {' '.join(aliases)}"
-        if not all(tok in searchable_corpus for tok in tokens):
-            continue
-
-        if codice == query_clean:
-            score = 130
-        elif nome == query_clean:
-            score = 120
-        elif codice.endswith(f" {query_clean}") or codice.startswith(f"{query_clean} "):
-            score = 100
-        elif any(part == query_clean for part in codice.split()):
-            score = 95
-        elif query_clean in codice:
-            score = 80
-        elif query_clean in nome:
-            score = 70
-        elif any(query_clean == a for a in aliases):
-            score = 65
-        elif query_clean in polo_nome:
-            score = 60
-        elif query_clean in ed_nome:
-            score = 50
-        else:
-            score = 30
-
-        scored_results.append((score, poi, piano, edificio, polo))
+        score = _score_aula(query_clean, tokens, poi, edificio, polo)
+        if score > 0:
+            scored_results.append((score, poi, piano, edificio, polo))
 
     scored_results.sort(
         key=lambda item: (
@@ -1019,6 +1341,89 @@ def search_aule(query: str, pois: list, piani: dict, edifici: dict, poli: dict) 
     if use_cache:
         _prune_cache(_SEARCH_CACHE, SEARCH_CACHE_MAX_SIZE)
         _SEARCH_CACHE[cache_key] = results
+    return results
+
+
+_CATEGORY_SEARCH_TERMS: Dict[str, Tuple[str, ...]] = {
+    "biblioteca": ("biblioteca", "biblioteche", "biblio", "library", "libraries", "sba"),
+    "museo": ("museo", "musei", "museum", "museums", "sma"),
+    "ufficio": ("ufficio", "uffici", "office", "offices"),
+    "dipartimento": ("dipartimento", "dipartimenti", "department", "departments", "dip"),
+}
+
+
+def _score_place_entity(query_clean: str, tokens: List[str], entity: dict) -> int:
+    """Calcola il punteggio di rilevanza per biblioteca, museo, ufficio o dipartimento."""
+    nome = (entity.get("nome") or "").strip().lower()
+    indirizzo = format_place_address(entity.get("indirizzo")).lower()
+    cat = (entity.get("category") or "").strip().lower()
+    aliases = [str(a).strip().lower() for a in (entity.get("alias") or []) if str(a).strip()]
+    cat_terms = _CATEGORY_SEARCH_TERMS.get(cat, ())
+    corpus = f"{nome} {indirizzo} {cat} {' '.join(cat_terms)} {' '.join(aliases)}"
+    if not all(tok in corpus for tok in tokens):
+        return 0
+
+    if nome == query_clean:
+        return 120
+    if any(a == query_clean for a in aliases):
+        return 110
+    if any(part == query_clean for part in nome.split()):
+        return 90
+    if query_clean in nome:
+        return 85
+    if any(query_clean in a for a in aliases):
+        return 75
+    if any(term.startswith(query_clean) for term in cat_terms) and len(query_clean) >= 3:
+        return 72
+    if query_clean in indirizzo:
+        return 45
+    return 30
+
+
+def search_all_entities(
+    query: str,
+    data: Dict[str, Any],
+    lang: str = DEFAULT_LANG,
+) -> List[Tuple[str, Any]]:
+    """Ricerca unificata su aule, biblioteche, musei, uffici e dipartimenti."""
+    query_clean = query.strip().lower()
+    tokens = query_clean.split()
+    if not tokens:
+        return []
+
+    lang_norm = resolve_lang(lang)
+    use_cache = data is _worker_venues_cache
+    cache_key = (_DATA_VERSION, " ".join(tokens), lang_norm)
+    if use_cache and cache_key in _ENTITY_SEARCH_CACHE:
+        return _ENTITY_SEARCH_CACHE[cache_key]
+
+    scored: List[Tuple[int, str, str, Any]] = []
+    piani = data.get("piani", {})
+    edifici = data.get("edifici", {})
+    poli = data.get("poli", {})
+
+    for poi in data.get("pois", []):
+        piano = piani.get(poi.get("piano_id", ""), {})
+        edificio = edifici.get(piano.get("edificio_id", ""), {})
+        polo = poli.get(edificio.get("polo_id", ""), {})
+        score = _score_aula(query_clean, tokens, poi, edificio, polo)
+        if score > 0:
+            sort_key = f"{(polo.get('nome') or '').lower()} {(poi.get('codice') or poi.get('nome') or '').lower()}"
+            scored.append((score, sort_key, "aula", (poi, piano, edificio, polo)))
+
+    for entity in list(data.get("places") or []) + list(data.get("departments") or []):
+        cat = (entity.get("category") or "").strip().lower()
+        if cat not in SUPPORTED_PLACE_CATEGORIES and cat != "dipartimento":
+            continue
+        score = _score_place_entity(query_clean, tokens, entity)
+        if score > 0:
+            scored.append((score, (entity.get("nome") or "").lower(), "place", entity))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    results = [(item[2], item[3]) for item in scored]
+    if use_cache:
+        _prune_cache(_ENTITY_SEARCH_CACHE, SEARCH_CACHE_MAX_SIZE)
+        _ENTITY_SEARCH_CACHE[cache_key] = results
     return results
 
 
@@ -1489,7 +1894,7 @@ def build_aula_rich_message(
 
     blocks: list = [
         {"type": "heading", "size": 1, "text": header_text},
-        {"type": "paragraph", "text": [{"type": "bold", "text": percorso}]},
+        {"type": "paragraph", "text": {"type": "bold", "text": percorso}},
     ]
 
     fb_lines = [
@@ -1821,6 +2226,150 @@ def build_settings_rich_message(
     return _ui_cache_set(cache_key, (blocks, "\n".join(fb_lines), _rich_rows_to_inline_markup(btn_rows)))
 
 
+def _format_library_hours_table_md(rows_list: List[Dict[str, str]], lang: str = DEFAULT_LANG) -> str:
+    col_date = t("common.col_date", lang)
+    col_hours = t("common.col_hours", lang)
+    w_date = max(len(col_date), *(len(item["date"]) for item in rows_list))
+    w_hours = max(len(col_hours), *(len(item["hours"]) for item in rows_list))
+    lines = [
+        f"{col_date:<{w_date}} | {col_hours:<{w_hours}}",
+        f"{'-' * w_date}-+-{'-' * w_hours}",
+    ]
+    for item in rows_list:
+        lines.append(f"{item['date']:<{w_date}} | {item['hours']:<{w_hours}}")
+    return "```\n" + "\n".join(lines) + "\n```"
+
+
+def _extract_place_seats(entity: dict) -> int:
+    if (entity.get("category") or "").strip().lower() != "biblioteca":
+        return 0
+    cap = (entity.get("metadata") or {}).get("capienza")
+    try:
+        return max(0, int(cap)) if cap is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _format_place_header(entity: dict, lang: str = DEFAULT_LANG) -> str:
+    nome = (entity.get("nome") or "").strip().upper()
+    cap_int = _extract_place_seats(entity)
+    if cap_int > 0:
+        return t("aula.header_with_seats", lang, code=nome, count=cap_int)
+    return nome
+
+
+def _format_place_inline_title(entity: dict, lang: str = DEFAULT_LANG) -> str:
+    nome = (entity.get("nome") or "").strip()
+    cap_int = _extract_place_seats(entity)
+    if cap_int > 0:
+        return t("aula.inline_title_with_seats", lang, code=nome, count=cap_int)
+    return nome
+
+
+def build_place_rich_message(
+    entity: dict,
+    lang: str = DEFAULT_LANG,
+    schedule_info: Optional[Dict[str, Any]] = None,
+) -> Tuple[list, str, InlineKeyboardMarkup]:
+    """Costruisce la scheda Rich Message (formato aula con indirizzo) per biblioteche, musei, uffici e dipartimenti."""
+    lang_norm = resolve_lang(lang)
+    entity_id = str(entity.get("id") or "")
+    cat = (entity.get("category") or "").strip().lower()
+    cache_key = (
+        ("place", _DATA_VERSION, cat, entity_id, lang_norm)
+        if (schedule_info is None and entity_id)
+        else None
+    )
+    if cache_key is not None:
+        cached = _ui_cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+    header_text = _format_place_header(entity, lang=lang_norm)
+    address_text = format_place_address(entity.get("indirizzo"), lang=lang_norm)
+
+    blocks: list = [
+        {"type": "heading", "size": 1, "text": header_text},
+        {"type": "paragraph", "text": {"type": "bold", "text": address_text}},
+    ]
+    fb_lines = [
+        f"*{_escape_md(header_text)}*",
+        "",
+        f"*{_escape_md(address_text)}*",
+    ]
+
+    if schedule_info is not None:
+        st_text = schedule_info.get("status_text") or ""
+        if st_text:
+            blocks.append(_rich_blockquote(st_text))
+            fb_lines.append("")
+            fb_lines.extend(f"> {line}" for line in st_text.splitlines())
+
+        table_cells = schedule_info.get("table_cells")
+        if table_cells:
+            blocks.append({"type": "table", "cells": table_cells})
+
+        rows_list = schedule_info.get("rows_list") or []
+        if rows_list:
+            fb_lines.extend(["", _format_library_hours_table_md(rows_list, lang=lang_norm)])
+
+        for notice in schedule_info.get("notices") or []:
+            notice_line = t("place.notice_prefix", lang_norm, notice=notice)
+            blocks.append(_rich_blockquote(notice_line))
+            fb_lines.extend(["", f"> {notice_line}"])
+
+    buttons: List[Dict[str, str]] = []
+    if cat == "biblioteca":
+        cb_data = f"libh|{entity_id}"
+        if len(cb_data.encode("utf-8")) <= 64 and extract_library_nid(entity):
+            btn_label = t("btn.refresh", lang_norm) if schedule_info is not None else t("btn.schedule", lang_norm)
+            buttons.append({"text": btn_label, "callback_data": cb_data})
+
+    buttons.append({"text": t("btn.map", lang_norm), "url": f"{MAP_BASE_URL}/{entity_id}"})
+    gmaps_url = entity.get("google_maps_url") or (entity.get("links") or {}).get("google_maps")
+    if gmaps_url:
+        buttons.append({"text": t("btn.google_maps", lang_norm), "url": gmaps_url})
+
+    btn_rows = [buttons]
+    blocks.extend(_make_rich_button_blocks(btn_rows))
+    result = (blocks, "\n".join(fb_lines), _rich_rows_to_inline_markup(btn_rows))
+    if cache_key is not None:
+        return _ui_cache_set(cache_key, result)
+    return result
+
+
+async def build_library_with_schedule(
+    place_id: str,
+    lang: str = DEFAULT_LANG,
+) -> Tuple[Optional[list], Optional[str], Optional[InlineKeyboardMarkup]]:
+    """Recupera gli orari settimanali SBA della biblioteca e costruisce la scheda aggiornata."""
+    lang_norm = resolve_lang(lang)
+    if ENABLE_WORKER_API:
+        await refresh_venues_from_worker(force=False)
+    data = load_aule_data()
+    target = next(
+        (
+            pl
+            for pl in (data.get("places") or [])
+            if str(pl.get("id") or "") == str(place_id)
+            and (pl.get("category") or "").strip().lower() == "biblioteca"
+        ),
+        None,
+    )
+    if not target:
+        return None, None, None
+
+    nid = extract_library_nid(target)
+    if not nid:
+        return None, None, None
+
+    now_dt = now_rome()
+    monday, sunday = get_week_bounds(now_dt)
+    instances = await fetch_sba_opening_hours(nid, monday.isoformat(), sunday.isoformat())
+    schedule_info = build_library_weekly_hours_info(instances, now_dt, lang=lang_norm)
+    return build_place_rich_message(target, lang=lang_norm, schedule_info=schedule_info)
+
+
 def build_inline_guide_blocks(lang: str = DEFAULT_LANG) -> list:
     lang_norm = resolve_lang(lang)
     cache_key = ("inline_guide", lang_norm)
@@ -1830,8 +2379,10 @@ def build_inline_guide_blocks(lang: str = DEFAULT_LANG) -> list:
     examples = [
         f"@{BOT_USERNAME} B1",
         f"@{BOT_USERNAME} Fibonacci",
-        f"@{BOT_USERNAME} Carmignani",
-        f"@{BOT_USERNAME} Magna",
+        f"@{BOT_USERNAME} Biblioteca Agraria",
+        f"@{BOT_USERNAME} Orto Botanico",
+        f"@{BOT_USERNAME} Segreteria Studenti",
+        f"@{BOT_USERNAME} Matematica",
     ]
     return _ui_cache_set(cache_key, [
         {"type": "heading", "size": 1, "text": t("inline.guide_heading", lang_norm)},
@@ -2080,34 +2631,38 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await refresh_venues_from_worker(force=False)
 
     data = load_aule_data()
-    pois = data.get("pois", [])
-    piani = data.get("piani", {})
-    edifici = data.get("edifici", {})
-    poli = data.get("poli", {})
+    matches = search_all_entities(query, data, lang=lang)
 
-    matches = search_aule(query, pois, piani, edifici, poli)
+    for kind, payload in matches[:50]:
+        if kind == "aula":
+            poi, piano, edificio, polo = payload
+            codice = (poi.get("codice") or poi.get("nome") or t("common.default_room_upper", lang)).strip()
+            cap = poi.get("capienza")
+            title_text = (
+                t("aula.inline_title_with_seats", lang, code=codice, count=cap)
+                if cap and cap > 0
+                else codice
+            )
+            percorso = build_percorso(poi, piano, edificio, polo, lang=lang)
+            blocks, _, _ = build_aula_rich_message(poi, piano, edificio, polo, lang=lang)
 
-    for poi, piano, edificio, polo in matches[:50]:
-        codice = (poi.get("codice") or poi.get("nome") or t("common.default_room_upper", lang)).strip()
-        cap = poi.get("capienza")
-        title_text = (
-            t("aula.inline_title_with_seats", lang, code=codice, count=cap)
-            if cap and cap > 0
-            else codice
-        )
-        percorso = build_percorso(poi, piano, edificio, polo, lang=lang)
-        blocks, _, _ = build_aula_rich_message(poi, piano, edificio, polo, lang=lang)
-
-        edificio_id = piano.get("edificio_id", "")
-        polo_id = edificio.get("polo_id", "") if edificio else ""
-        thumb_aula = get_building_icon_url(edificio_id, polo_id=polo_id, data=data)
+            edificio_id = piano.get("edificio_id", "")
+            polo_id = edificio.get("polo_id", "") if edificio else ""
+            thumb_url = get_building_icon_url(edificio_id, polo_id=polo_id, data=data)
+            description = percorso
+        else:
+            entity = payload
+            title_text = _format_place_inline_title(entity, lang=lang)
+            description = format_place_address(entity.get("indirizzo"), lang=lang)
+            blocks, _, _ = build_place_rich_message(entity, lang=lang)
+            thumb_url = get_place_icon_url(entity.get("category", ""))
 
         results.append(
             InlineQueryResultArticle(
                 id=str(uuid4()),
                 title=title_text,
-                description=percorso,
-                thumbnail_url=thumb_aula,
+                description=description,
+                thumbnail_url=thumb_url,
                 thumbnail_width=INLINE_THUMBNAIL_SIZE,
                 thumbnail_height=INLINE_THUMBNAIL_SIZE,
                 input_message_content=CustomInputRichMessageContent(blocks),
@@ -2119,7 +2674,7 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Gestisce i callback query dai bottoni inline (sched|<aula_id>, set|lang|<code>)."""
+    """Gestisce i callback query dai bottoni inline (sched|<aula_id>, libh|<place_id>, set|lang|<code>)."""
     query = update.callback_query
     if not query or not query.data:
         return
@@ -2158,6 +2713,17 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if action == "sched" and len(data) >= 2:
         aula_id = data[1]
         blocks, fallback_text, fallback_markup = await build_aula_with_schedule(aula_id, lang=lang)
+        if blocks:
+            await safe_edit_message(
+                context.bot,
+                query,
+                text=fallback_text,
+                rich_blocks=blocks,
+                reply_markup=fallback_markup,
+            )
+    elif action == "libh" and len(data) >= 2:
+        place_id = data[1]
+        blocks, fallback_text, fallback_markup = await build_library_with_schedule(place_id, lang=lang)
         if blocks:
             await safe_edit_message(
                 context.bot,
